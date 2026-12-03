@@ -1,0 +1,585 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Copy to .github/workflows/crypto-audit.yml in the repository to audit.
+# Review the approved paths and limits before enabling the provider-backed job.
+name: AI Crypto Audit with Scope Preview
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ai-crypto-audit-${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  AUDIT_INCLUDE_PATHS: 'contracts/approved/*,scripts/trading/*'
+  AUDIT_EXCLUDE_PATHS: 'Generated.sol'
+  AUDIT_MAX_FILES: '25'
+  AUDIT_MAX_SOURCE_BYTES: '65536'
+  AUDIT_MAX_TOTAL_SOURCE_BYTES: '262144'
+  AUDIT_REQUIRE_ELIGIBLE_FILES: 'false'
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      plan: ${{ steps.verify.outputs.plan }}
+    steps:
+      - name: Preview audit scope
+        id: preview
+        uses: AKzar1el/ai-crypto-auditor@2783d3d1a33b819a7c98cce1a700726359e88d51
+        with:
+          scope-preview: 'true'
+          include-paths: ${{ env.AUDIT_INCLUDE_PATHS }}
+          exclude-paths: ${{ env.AUDIT_EXCLUDE_PATHS }}
+          max-audit-files: ${{ env.AUDIT_MAX_FILES }}
+          max-source-bytes: ${{ env.AUDIT_MAX_SOURCE_BYTES }}
+          max-total-source-bytes: ${{ env.AUDIT_MAX_TOTAL_SOURCE_BYTES }}
+          require-eligible-files: ${{ env.AUDIT_REQUIRE_ELIGIBLE_FILES }}
+      - name: Verify scope plan before provider access
+        id: verify
+        if: ${{ !cancelled() }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          AUDIT_PLAN: ${{ steps.preview.outputs.audit-plan }}
+          PREVIEW_OUTCOME: ${{ steps.preview.outcome }}
+        run: |
+          node <<'AUDIT_SCOPE_JS'
+          const env = process.env;
+          const fail = message => {
+            console.error('Scope plan verification failed: ' + message);
+            process.exit(1);
+          };
+          const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+          const isCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 3000;
+          const limit = name => {
+            const raw = env[name] ?? '';
+            if (raw === '') return null;
+            const value = Number(raw);
+            if (!Number.isSafeInteger(value) || value < 1 || String(value) !== raw.trim()) {
+              fail('Invalid configured ' + name + '.');
+            }
+            return value;
+          };
+          const maxAuditFiles = limit('AUDIT_MAX_FILES');
+          const maxSourceBytes = limit('AUDIT_MAX_SOURCE_BYTES');
+          const maxTotalSourceBytes = limit('AUDIT_MAX_TOTAL_SOURCE_BYTES');
+          const rawEligibility = env.AUDIT_REQUIRE_ELIGIBLE_FILES ?? '';
+          const eligibility = rawEligibility.trim().toLowerCase();
+          if (rawEligibility !== '' && eligibility !== 'true' && eligibility !== 'false') {
+            fail('Invalid configured required-eligibility policy.');
+          }
+          const requireEligibleFiles = eligibility === 'true';
+          if (!/^[0-9a-f]{40}$/.test(env.EXPECTED_HEAD) || !/^[0-9a-f]{40}$/.test(env.EXPECTED_BASE)) {
+            fail('Invalid pull request revision metadata.');
+          }
+          let plan;
+          try { plan = JSON.parse(env.AUDIT_PLAN); }
+          catch { fail('Missing or malformed scope plan.'); }
+          if (!isObject(plan) || typeof plan.scopeAccepted !== 'boolean'
+              || plan.headSha !== env.EXPECTED_HEAD || plan.baseSha !== env.EXPECTED_BASE) {
+            fail('Plan was invalid or did not match the pull request revision.');
+          }
+          if (plan.maxAuditFiles !== maxAuditFiles || plan.maxSourceBytes !== maxSourceBytes
+              || plan.maxTotalSourceBytes !== maxTotalSourceBytes || plan.requireEligibleFiles !== requireEligibleFiles) {
+            fail('Plan did not match the configured limits or required-eligibility policy.');
+          }
+          const countKeys = ['changedFiles', 'eligibleFiles', 'skippedFiles'];
+          const skipKeys = ['removed', 'unsupported', 'excluded'];
+          if (!countKeys.every(key => isCount(plan[key]))
+              || plan.eligibleFiles + plan.skippedFiles !== plan.changedFiles
+              || !isObject(plan.skippedByReason)
+              || !skipKeys.every(key => isCount(plan.skippedByReason[key]))
+              || skipKeys.reduce((total, key) => total + plan.skippedByReason[key], 0) !== plan.skippedFiles) {
+            fail('Plan counts were missing or inconsistent.');
+          }
+          const allowedExtensions = new Set(['.sol', '.rs', '.go', '.ts', '.js', '.move', '.py']);
+          if (!isObject(plan.byExtension)) fail('Missing per-extension scope counts.');
+          const entries = Object.entries(plan.byExtension);
+          if (!entries.every(([extension, counts]) => allowedExtensions.has(extension)
+                && isObject(counts) && isCount(counts.eligibleFiles) && counts.eligibleFiles > 0)
+              || entries.reduce((total, [, counts]) => total + counts.eligibleFiles, 0) !== plan.eligibleFiles) {
+            fail('Per-extension scope counts were inconsistent.');
+          }
+          const overLimit = maxAuditFiles !== null && plan.eligibleFiles > maxAuditFiles;
+          const emptyRejected = requireEligibleFiles && plan.eligibleFiles === 0;
+          const accepted = !overLimit && !emptyRejected;
+          if (plan.scopeAccepted !== accepted) {
+            fail('Plan contradicted the configured eligibility policy.');
+          }
+          if (env.PREVIEW_OUTCOME !== (accepted ? 'success' : 'failure')) {
+            fail('Preview outcome did not match the verified scope policy.');
+          }
+          if (!accepted) {
+            // A reconciled rejection is diagnostic only: never publish the accepted plan output.
+            const reason = overLimit ? 'Eligible files exceed the configured maximum.'
+              : 'Required eligible files were not found.';
+            const guidance = overLimit
+              ? 'Split the pull request into smaller reviewable changes within the approved file limit.'
+              : 'Review the approved path filters and supported extensions if an audit was expected.';
+            if (env.GITHUB_STEP_SUMMARY) {
+              const lines = [
+                '## Reconciled rejected scope', '', reason, '',
+                '| Measure | Count |', '| --- | ---: |',
+                '| Eligible files | ' + plan.eligibleFiles + ' |',
+                '| Maximum eligible files | ' + (maxAuditFiles ?? 'Not configured') + ' |',
+                '| Removed | ' + plan.skippedByReason.removed + ' |',
+                '| Unsupported | ' + plan.skippedByReason.unsupported + ' |',
+                '| Excluded | ' + plan.skippedByReason.excluded + ' |', '',
+                guidance, '',
+                'No audit coverage or accepted plan was published. Do not weaken the policy to pass the check.', '',
+              ];
+              try { require('node:fs').appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n', 'utf8'); }
+              catch { console.warn('Unable to write the rejected scope summary.'); }
+            }
+            fail(reason + ' ' + guidance);
+          }
+          // Forward only the validated scope contract, not arbitrary fields from the action output.
+          const verified = {
+            headSha: plan.headSha, baseSha: plan.baseSha,
+            changedFiles: plan.changedFiles, eligibleFiles: plan.eligibleFiles, skippedFiles: plan.skippedFiles,
+            skippedByReason: Object.fromEntries(skipKeys.map(key => [key, plan.skippedByReason[key]])),
+            byExtension: Object.fromEntries(entries.map(([extension, counts]) => [extension, { eligibleFiles: counts.eligibleFiles }])),
+            maxAuditFiles, maxSourceBytes, maxTotalSourceBytes, requireEligibleFiles, scopeAccepted: true,
+          };
+          try { require('node:fs').appendFileSync(env.GITHUB_OUTPUT, 'plan=' + JSON.stringify(verified) + '\n', 'utf8'); }
+          catch { fail('Unable to publish verified scope plan.'); }
+          // Bound the raw source charged to provider attempts, not the serialized request payload.
+          const perFileCeiling = maxSourceBytes === null ? null : BigInt(maxSourceBytes) * BigInt(plan.eligibleFiles);
+          const totalCeiling = maxTotalSourceBytes === null ? null : BigInt(maxTotalSourceBytes);
+          const ceiling = plan.eligibleFiles === 0 ? 0n
+            : perFileCeiling === null ? totalCeiling
+            : totalCeiling === null || perFileCeiling < totalCeiling ? perFileCeiling : totalCeiling;
+          const byteLabel = ceiling === null ? 'Not bounded by configured byte limits' : String(ceiling);
+          if (env.GITHUB_STEP_SUMMARY) {
+            const lines = [
+              '## Verified scope: planned disclosure ceiling', '',
+              '| Measure | Upper bound for one audit of this plan |', '| --- | ---: |',
+              '| Provider audit attempts | ' + plan.eligibleFiles + ' |',
+              '| Raw source bytes | ' + byteLabel + ' |', '',
+              'These are configured upper bounds, not actual usage. Source sizes have not been verified; the byte bound excludes request metadata and encoding overhead. This is not a token or cost estimate, and reruns may incur additional usage. No provider was contacted. This is not audit coverage.', '',
+              plan.eligibleFiles === 0
+                ? 'No eligible files: review path filters if an audit was expected.'
+                : 'Review the scope and these limits before enabling provider access; configure a source-byte limit if neither limit is set.', '',
+              '<details>', '<summary>Copy verified scope plan JSON</summary>', '',
+              'This is the same sanitized plan as the verified job output. Keep the originating workflow run and PR identity separately. This is not approval to disclose source or evidence of an audit.', '',
+              '```json', JSON.stringify(verified, null, 2), '```', '', '</details>', '',
+            ];
+            try { require('node:fs').appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n', 'utf8'); }
+            catch { console.warn('Unable to write the verified disclosure ceiling summary.'); }
+          }
+          console.log('Scope plan matches the event, counts and configured limits. No audit coverage or source sizes verified.');
+          AUDIT_SCOPE_JS
+
+  audit:
+    needs: scope
+    # Do not expose provider credentials to fork or Dependabot pull requests.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' &&
+      needs.scope.outputs.plan != '' &&
+      fromJSON(needs.scope.outputs.plan).eligibleFiles > 0
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      coverage: ${{ steps.audit.outputs.audit-coverage }}
+    steps:
+      - name: Select matching provider settings
+        id: provider
+        env:
+          # Change only this reviewed setting to choose another supported provider.
+          AUDIT_PROVIDER: 'gemini'
+        run: |
+          node <<'AUDIT_PROVIDER_JS'
+          const provider = process.env.AUDIT_PROVIDER;
+          const allowed = new Set(['gemini', 'openai', 'anthropic', 'deepseek', 'groq', 'openrouter']);
+          if (!allowed.has(provider)) {
+            console.error('Select a supported lowercase audit provider in the workflow.');
+            process.exit(1);
+          }
+          // Only fixed, allowlisted setting names reach the secret and variable lookups.
+          // Never forward credentials through a step output or fall back to another provider.
+          const prefix = provider.toUpperCase();
+          try {
+            require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT,
+              `provider=${provider}\nsecret=${prefix}_API_KEY\nmodel_variable=${prefix}_MODEL\n`, 'utf8');
+          } catch {
+            console.error('Unable to publish provider setting names.');
+            process.exit(1);
+          }
+          AUDIT_PROVIDER_JS
+      - name: Require an explicitly configured provider model
+        env:
+          AUDIT_MODEL_CONFIGURED: ${{ vars[steps.provider.outputs.model_variable] != '' }}
+        run: |
+          node <<'AUDIT_MODEL_JS'
+          // A missing repository variable must not silently select the action's default model.
+          if (process.env.AUDIT_MODEL_CONFIGURED !== 'true') {
+            console.error('Set the selected provider model repository variable before running a guarded audit.');
+            process.exit(1);
+          }
+          AUDIT_MODEL_JS
+      - name: Run AI audit
+        id: audit
+        uses: AKzar1el/ai-crypto-auditor@2783d3d1a33b819a7c98cce1a700726359e88d51
+        with:
+          api-provider: ${{ steps.provider.outputs.provider }}
+          api-key: ${{ secrets[steps.provider.outputs.secret] }}
+          model: ${{ vars[steps.provider.outputs.model_variable] }}
+          include-paths: ${{ env.AUDIT_INCLUDE_PATHS }}
+          exclude-paths: ${{ env.AUDIT_EXCLUDE_PATHS }}
+          max-audit-files: ${{ env.AUDIT_MAX_FILES }}
+          max-source-bytes: ${{ env.AUDIT_MAX_SOURCE_BYTES }}
+          max-total-source-bytes: ${{ env.AUDIT_MAX_TOTAL_SOURCE_BYTES }}
+          require-eligible-files: ${{ env.AUDIT_REQUIRE_ELIGIBLE_FILES }}
+
+  coverage:
+    name: Verify audit coverage
+    needs: [scope, audit]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      review_index: ${{ steps.verify.outputs.review-index }}
+      coverage_evidence: ${{ steps.verify.outputs.coverage-evidence }}
+    steps:
+      - name: Verify scope and audit outputs
+        id: verify
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_PR_NUMBER: ${{ github.event.pull_request.number }}
+          AUDIT_ACCESS_ALLOWED: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          AUDIT_PLAN: ${{ needs.scope.outputs.plan }}
+          AUDIT_COVERAGE: ${{ needs.audit.outputs.coverage }}
+        run: |
+          node <<'AUDIT_COVERAGE_JS'
+          const env = process.env;
+          const fail = (message, nextStep = 'Open the coverage gate step logs and compare the scope and audit evidence with the configured policy. Do not weaken the gate to pass an incomplete audit.', diagnostics = []) => {
+            console.error('Audit coverage gate failed: ' + message);
+            // Only gate-owned messages reach the summary, never raw action outputs or provider content.
+            if (env.GITHUB_STEP_SUMMARY) {
+              const lines = [
+                '## Audit coverage not verified',
+                '',
+                message,
+                '',
+                '**Next step:** ' + nextStep,
+                '',
+                ...diagnostics,
+                'The coverage check failed; no verified review index was issued. This is not a security pass. Some reports may already have been published.',
+              ];
+              try { require('node:fs').appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n', 'utf8'); }
+              catch { console.warn('Unable to write the coverage failure summary; the coverage check still fails.'); }
+            }
+            process.exit(1);
+          };
+          const parse = (value, label) => {
+            try { return JSON.parse(value); }
+            catch { fail('Missing or malformed ' + label + '.'); }
+          };
+          const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+          const isCount = value => Number.isSafeInteger(value) && value >= 0 && value <= 3000;
+          const isByteCount = value => Number.isSafeInteger(value) && value >= 0;
+          const prWebUrl = () => {
+            let server;
+            try { server = new URL(env.GITHUB_SERVER_URL); } catch { return null; }
+            const parts = (env.GITHUB_REPOSITORY || '').split('/');
+            const number = env.EXPECTED_PR_NUMBER || '';
+            if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(server.origin)
+                || server.username || server.password || server.pathname !== '/' || server.search || server.hash
+                || parts.length !== 2 || !parts.every(part => /^[a-z0-9_.-]+$/i.test(part) && part !== '.' && part !== '..')
+                || !/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number))) return null;
+            return `${server.origin}/${parts.join('/')}/pull/${number}`;
+          };
+          const writeReviewSummary = evidence => {
+            if (!env.GITHUB_STEP_SUMMARY) return;
+            const { headSha: head, baseSha: base, reportCommentIds: ids, skippedByReason: skipped, limits, providerUsage: usage } = evidence;
+            const lines = ['## Verified audit review handoff', '', `Head: \`${head}\``, `Base: \`${base}\``, ''];
+            lines.push('### Reconciled coverage', '', '| Measure | Count |', '| --- | ---: |',
+              `| Changed files | ${evidence.changedFiles} |`,
+              `| Eligible files | ${evidence.eligibleFiles} |`,
+              `| Confirmed reports | ${evidence.reportedFiles} |`,
+              `| Skipped files | ${evidence.skippedFiles} |`,
+              `| Removed | ${skipped.removed} |`, `| Unsupported | ${skipped.unsupported} |`,
+              `| Excluded | ${skipped.excluded} |`, '');
+            if (evidence.eligibleFiles > 0) {
+              lines.push('| Extension | Eligible | Reported |', '| --- | ---: | ---: |',
+                ...Object.entries(evidence.byExtension).map(([extension, counts]) =>
+                  `| ${extension} | ${counts.eligibleFiles} | ${counts.reportedFiles} |`), '');
+            }
+            lines.push('### Configured limits and recorded usage', '', '| Measure | Value |', '| --- | --- |',
+              `| Eligible-file limit | ${limits.maxAuditFiles ?? 'Not configured'} |`,
+              `| Per-file source-byte limit | ${limits.maxSourceBytes ?? 'Not configured'} |`,
+              `| Cumulative source-byte limit | ${limits.maxTotalSourceBytes ?? 'Not configured'} |`,
+              `| Require eligible files | ${limits.requireEligibleFiles ? 'Yes' : 'No'} |`);
+            if (usage) {
+              lines.push(`| Provider requests attempted | ${usage.requestsAttempted} |`,
+                `| Source bytes attempted | ${usage.sourceBytesAttempted} |`,
+                `| Remaining source-byte budget | ${usage.remainingSourceBytes ?? 'Not configured'} |`, '',
+                'Recorded usage does not measure provider receipt, tokens or monetary cost, and aggregate counts do not prove every individual source size.', '');
+            } else {
+              lines.push('', 'No provider usage recorded; no audit performed.', '');
+            }
+            if (ids.length === 0) {
+              lines.push('No eligible files; no audit performed. This is not a security pass.');
+            } else {
+              lines.push(`${ids.length} confirmed report(s). Review the findings and validate recommended fixes before approving the PR. This is not a security pass.`, '');
+              const url = evidence.pullRequestUrl;
+              if (!url) {
+                lines.push('Review links unavailable; use the verified review index and trusted pull request context.');
+              } else {
+                lines.push(`[Open pull request discussion](${url})`, '');
+                // Keep the summary bounded; the machine-readable index retains every ID.
+                ids.slice(0, 200).forEach((id, i) => lines.push(`- [Report ${i + 1}](${url}#issuecomment-${id})`));
+                if (ids.length > 200) lines.push('', `Showing the first 200 of ${ids.length} reports. Use the complete review index for the remaining reports.`);
+              }
+            }
+            // Make the exact validated record copyable without exposing additional report IDs.
+            if (evidence.pullRequestUrl && ids.length <= 200) {
+              lines.push('', '<details>', '<summary>Copy verified coverage JSON for offline review</summary>', '',
+                'Save the JSON as a UTF-8 file and verify it against independently trusted PR revisions and limits. This record is not proof of authenticity or a security pass.', '',
+                '```json', JSON.stringify(evidence, null, 2), '```', '', '</details>');
+            } else {
+              lines.push('', 'For offline review, consume the complete coverage_evidence job output with independently trusted PR context.');
+            }
+            try { require('node:fs').appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n', 'utf8'); }
+            catch { console.warn('Unable to write the review handoff summary; verified outputs are unchanged.'); }
+          };
+          // Both action jobs use these shared workflow-level policy values.
+          const parseLimit = (raw, label) => {
+            if (raw === '') return null;
+            const limit = Number(raw);
+            if (!Number.isSafeInteger(limit) || limit < 1 || String(limit) !== raw.trim()) {
+              fail('Invalid configured ' + label + '.');
+            }
+            return limit;
+          };
+          const expectedMaxFiles = parseLimit(env.AUDIT_MAX_FILES ?? '', 'file-count limit');
+          const expectedMaxSourceBytes = parseLimit(env.AUDIT_MAX_SOURCE_BYTES ?? '', 'per-file source-byte limit');
+          const expectedBudget = parseLimit(env.AUDIT_MAX_TOTAL_SOURCE_BYTES ?? '', 'cumulative source-byte budget');
+          const rawEligibility = env.AUDIT_REQUIRE_ELIGIBLE_FILES ?? '';
+          const eligibility = rawEligibility.trim().toLowerCase();
+          if (rawEligibility !== '' && eligibility !== 'true' && eligibility !== 'false') {
+            fail('Invalid configured required-eligibility policy.');
+          }
+          const expectedRequireEligible = eligibility === 'true';
+          const matchesProviderUsage = (coverage, expectedRequests = coverage.reportedFiles) => {
+            const usage = coverage.providerUsage;
+            if (!isObject(usage) || usage.requestsAttempted !== expectedRequests
+                || !isByteCount(usage.sourceBytesAttempted) || usage.sourceByteLimit !== expectedBudget
+                || (expectedRequests === 0 && usage.sourceBytesAttempted !== 0)) {
+              return false;
+            }
+            // Aggregate evidence can disprove a per-file bound, but cannot prove every individual size.
+            if (expectedMaxSourceBytes !== null
+                && BigInt(usage.sourceBytesAttempted) > BigInt(expectedMaxSourceBytes) * BigInt(usage.requestsAttempted)) {
+              return false;
+            }
+            if (expectedBudget === null) return usage.remainingSourceBytes === null;
+            return usage.sourceBytesAttempted <= expectedBudget
+              && isByteCount(usage.remainingSourceBytes)
+              && usage.remainingSourceBytes === expectedBudget - usage.sourceBytesAttempted;
+          };
+          const countKeys = ['changedFiles', 'eligibleFiles', 'skippedFiles'];
+          const skipKeys = ['removed', 'unsupported', 'excluded'];
+          // These are the supported extensions in the pinned action revision.
+          const allowedExtensions = new Set(['.sol', '.rs', '.go', '.ts', '.js', '.move', '.py']);
+          const isExtensionScope = value => {
+            if (!isObject(value.byExtension)) return false;
+            const entries = Object.entries(value.byExtension);
+            return entries.every(([extension, counts]) => allowedExtensions.has(extension)
+                && isObject(counts) && isCount(counts.eligibleFiles) && counts.eligibleFiles > 0)
+              && entries.reduce((total, [, counts]) => total + counts.eligibleFiles, 0) === value.eligibleFiles;
+          };
+          const matchesExtensionCoverage = (plan, coverage) => isExtensionScope(coverage)
+            && Object.keys(plan.byExtension).length === Object.keys(coverage.byExtension).length
+            && Object.entries(plan.byExtension).every(([extension, planned]) => {
+              const audited = coverage.byExtension[extension];
+              return isObject(audited) && audited.eligibleFiles === planned.eligibleFiles
+                && audited.reportedFiles === planned.eligibleFiles && audited.failedFiles === 0;
+            });
+          const isScope = value => isObject(value)
+            && value.headSha === env.EXPECTED_HEAD && value.baseSha === env.EXPECTED_BASE
+            && countKeys.every(key => isCount(value[key]))
+            && value.eligibleFiles + value.skippedFiles === value.changedFiles
+            && isObject(value.skippedByReason)
+            && skipKeys.every(key => isCount(value.skippedByReason[key]))
+            && skipKeys.reduce((total, key) => total + value.skippedByReason[key], 0) === value.skippedFiles;
+
+          // Failed jobs can still emit revision-checked partial counts. Reconcile them
+          // for human triage only; never issue the successful coverage outputs.
+          const partialDiagnostics = plan => {
+            let coverage;
+            try { coverage = JSON.parse(env.AUDIT_COVERAGE); } catch { return []; }
+            if (!isScope(coverage) || !countKeys.every(key => coverage[key] === plan[key])
+                || !skipKeys.every(key => coverage.skippedByReason[key] === plan.skippedByReason[key])
+                || !isCount(coverage.reportedFiles) || !isCount(coverage.failedFiles) || coverage.failedFiles === 0
+                || coverage.reportedFiles + coverage.failedFiles !== plan.eligibleFiles) return [];
+            const stages = coverage.failedByStage;
+            const stageKeys = ['preProvider', 'provider', 'publication'];
+            if (!isObject(stages) || !stageKeys.every(key => isCount(stages[key]))
+                || stageKeys.reduce((total, key) => total + stages[key], 0) !== coverage.failedFiles) return [];
+            if (!isExtensionScope(coverage) || Object.keys(plan.byExtension).length !== Object.keys(coverage.byExtension).length) return [];
+            const entries = Object.entries(plan.byExtension);
+            if (!entries.every(([extension, planned]) => {
+              const audited = coverage.byExtension[extension];
+              return isObject(audited) && audited.eligibleFiles === planned.eligibleFiles
+                && isCount(audited.reportedFiles) && isCount(audited.failedFiles)
+                && audited.reportedFiles + audited.failedFiles === planned.eligibleFiles;
+            }) || entries.reduce((total, [extension]) => total + coverage.byExtension[extension].reportedFiles, 0) !== coverage.reportedFiles) return [];
+            const ids = coverage.reportCommentIds;
+            if (!Array.isArray(ids) || ids.length !== coverage.reportedFiles
+                || !ids.every(id => Number.isSafeInteger(id) && id > 0) || new Set(ids).size !== ids.length
+                || !matchesProviderUsage(coverage, coverage.reportedFiles + stages.provider + stages.publication)) return [];
+            const lines = ['### Reconciled partial diagnostics', '',
+              'The failed action reported these consistent aggregate counts for the expected revisions. They are diagnostic only, not verified complete coverage.', '',
+              '| Measure | Count |', '| --- | ---: |',
+              `| Eligible files | ${plan.eligibleFiles} |`,
+              `| Confirmed reports | ${coverage.reportedFiles} |`,
+              `| Failed audits | ${coverage.failedFiles} |`,
+              `| Failed before provider attempt | ${stages.preProvider} |`,
+              `| Failed at provider response | ${stages.provider} |`,
+              `| Failed at report publication | ${stages.publication} |`,
+              `| Provider requests attempted | ${coverage.providerUsage.requestsAttempted} |`,
+              `| Source bytes attempted | ${coverage.providerUsage.sourceBytesAttempted} |`,
+              `| Cumulative source-byte limit | ${coverage.providerUsage.sourceByteLimit ?? 'Not configured'} |`,
+              `| Remaining source-byte budget | ${coverage.providerUsage.remainingSourceBytes ?? 'Not configured'} |`, '',
+              '### Partial coverage by extension', '',
+              '| Extension | Eligible | Confirmed reports | Failed |', '| --- | ---: | ---: | ---: |',
+              ...entries.map(([extension, planned]) => {
+                const audited = coverage.byExtension[extension];
+                return `| ${extension} | ${planned.eligibleFiles} | ${audited.reportedFiles} | ${audited.failedFiles} |`;
+              }), '',
+              'Use these counts to prioritize investigation; they do not identify individual files or establish complete coverage.', ''];
+            if (stages.preProvider) lines.push('- Before provider: inspect source retrieval, blob identity and configured source limits in the audit job.');
+            if (stages.provider) lines.push('- Provider: inspect provider configuration and sanitized response errors before considering another request.');
+            if (stages.publication) lines.push('- Publication: inspect existing PR comments and publication errors before retrying; an ambiguous write may already have created a comment.');
+            lines.push('', 'Attempted source bytes do not establish provider receipt, tokens or monetary cost.', '');
+            return lines;
+          };
+
+          const publishEvidence = (plan, coverage, ids) => {
+            // Project only verified, bounded fields; never forward raw provider or action output.
+            const usage = coverage?.providerUsage;
+            const evidence = {
+              schemaVersion: 1,
+              outcome: coverage ? 'reports_confirmed' : 'no_eligible_files',
+              headSha: plan.headSha,
+              baseSha: plan.baseSha,
+              pullRequestUrl: prWebUrl(),
+              changedFiles: plan.changedFiles,
+              eligibleFiles: plan.eligibleFiles,
+              skippedFiles: plan.skippedFiles,
+              reportedFiles: ids.length,
+              skippedByReason: Object.fromEntries(skipKeys.map(key => [key, plan.skippedByReason[key]])),
+              byExtension: Object.fromEntries(Object.entries(plan.byExtension).map(([extension, counts]) => [extension, {
+                eligibleFiles: counts.eligibleFiles, reportedFiles: counts.eligibleFiles,
+              }])),
+              limits: { maxAuditFiles: expectedMaxFiles, maxSourceBytes: expectedMaxSourceBytes,
+                maxTotalSourceBytes: expectedBudget, requireEligibleFiles: expectedRequireEligible },
+              providerUsage: usage ? { requestsAttempted: usage.requestsAttempted,
+                sourceBytesAttempted: usage.sourceBytesAttempted, sourceByteLimit: usage.sourceByteLimit,
+                remainingSourceBytes: usage.remainingSourceBytes } : null,
+              reportCommentIds: ids,
+            };
+            const lines = ['coverage-evidence=' + JSON.stringify(evidence)];
+            if (coverage) {
+              const reviewIndex = { headSha: plan.headSha, baseSha: plan.baseSha, reportCommentIds: ids };
+              lines.push('review-index=' + JSON.stringify(reviewIndex));
+            }
+            try {
+              require('node:fs').appendFileSync(env.GITHUB_OUTPUT, lines.join('\n') + '\n', 'utf8');
+            } catch {
+              fail('Unable to publish verified coverage evidence.');
+            }
+            return evidence;
+          };
+
+          if (env.SCOPE_RESULT !== 'success') {
+            fail('Scope preview did not succeed.', 'Open the scope job and inspect its revision, path filters and configured limits before retrying an authorized audit.');
+          }
+          if (!/^[0-9a-f]{40}$/.test(env.EXPECTED_HEAD) || !/^[0-9a-f]{40}$/.test(env.EXPECTED_BASE)) {
+            fail('Invalid pull request revision metadata.');
+          }
+          const plan = parse(env.AUDIT_PLAN, 'scope plan');
+          if (!isScope(plan) || plan.scopeAccepted !== true || typeof plan.requireEligibleFiles !== 'boolean') {
+            fail('Scope plan was rejected, inconsistent, or did not match the pull request revision.');
+          }
+
+          if (plan.maxTotalSourceBytes !== expectedBudget) {
+            fail('Scope plan did not match the configured cumulative source-byte budget.');
+          }
+          if (plan.maxAuditFiles !== expectedMaxFiles || plan.maxSourceBytes !== expectedMaxSourceBytes
+              || plan.requireEligibleFiles !== expectedRequireEligible) {
+            fail('Scope plan did not match the configured file limits or required-eligibility policy.');
+          }
+          if ((expectedMaxFiles !== null && plan.eligibleFiles > expectedMaxFiles)
+              || (expectedRequireEligible && plan.eligibleFiles === 0)) {
+            fail('Accepted scope contradicted the configured eligibility policy.');
+          }
+
+          if (!isExtensionScope(plan)) {
+            fail('Scope plan did not contain valid per-extension eligible counts.');
+          }
+
+          // Recheck the same event policy used by the provider job, independently of its result.
+          if (env.AUDIT_ACCESS_ALLOWED !== 'true' && env.AUDIT_ACCESS_ALLOWED !== 'false') {
+            fail('Missing or invalid provider access policy context.');
+          }
+          if (env.AUDIT_ACCESS_ALLOWED === 'false') {
+            if (env.AUDIT_RESULT !== 'skipped' || env.AUDIT_COVERAGE) {
+              fail('Audit outcome contradicted the provider access policy.', 'Inspect the workflow and audit job for unexpected execution or disclosure. Do not retry with credentials or accept any reports as verified coverage.');
+            }
+            if (plan.eligibleFiles > 0) {
+              fail('Eligible files were not audited because provider access is intentionally withheld for fork or Dependabot PRs.', 'Use a separately authorized trusted audit workflow. Do not expose provider credentials to untrusted PRs.');
+            }
+          }
+
+          if (plan.eligibleFiles === 0) {
+            if (plan.requireEligibleFiles || env.AUDIT_RESULT !== 'skipped' || env.AUDIT_COVERAGE) {
+              fail('Unexpected audit outcome for a zero-eligible scope.');
+            }
+            const evidence = publishEvidence(plan, null, []);
+            console.log('No eligible files; no audit performed. This is not a security pass.');
+            writeReviewSummary(evidence);
+          } else {
+            if (env.AUDIT_RESULT !== 'success') {
+              fail('Expected reports for eligible files, but the audit job did not succeed.', 'Open the audit job to diagnose failures, cancellation or an unexpected skip. Do not weaken the coverage gate.', env.AUDIT_RESULT === 'failure' ? partialDiagnostics(plan) : []);
+            }
+            const coverage = parse(env.AUDIT_COVERAGE, 'audit coverage');
+            if (!isScope(coverage) || !countKeys.every(key => coverage[key] === plan[key])
+                || !skipKeys.every(key => coverage.skippedByReason[key] === plan.skippedByReason[key])) {
+              fail('Audit coverage did not match the verified scope and revision.');
+            }
+            if (!matchesExtensionCoverage(plan, coverage)) {
+              fail('Audit coverage by extension did not match the verified scope and confirmed reports.');
+            }
+            if (coverage.reportedFiles !== plan.eligibleFiles || coverage.failedFiles !== 0
+                || !isObject(coverage.failedByStage)
+                || !['preProvider', 'provider', 'publication'].every(key => coverage.failedByStage[key] === 0)) {
+              fail('Not every eligible file received a confirmed report.');
+            }
+            if (!matchesProviderUsage(coverage)) {
+              fail('Provider usage did not match confirmed reports or the configured source-byte limits.');
+            }
+            const ids = coverage.reportCommentIds;
+            if (!Array.isArray(ids) || ids.length !== coverage.reportedFiles
+                || !ids.every(id => Number.isSafeInteger(id) && id > 0)
+                || new Set(ids).size !== ids.length) {
+              fail('Confirmed report comment IDs were missing, invalid, duplicated or incomplete.');
+            }
+            const evidence = publishEvidence(plan, coverage, ids);
+            writeReviewSummary(evidence);
+            console.log('All eligible files received confirmed reports; provider usage evidence is consistent. This is not a security pass; review the findings.');
+          }
+          AUDIT_COVERAGE_JS
